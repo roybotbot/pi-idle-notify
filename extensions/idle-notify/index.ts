@@ -6,10 +6,13 @@ import path from "node:path";
 const STATUS_VALUES = ["finished", "question", "error", "permission", "misc"] as const;
 type NotifyStatus = (typeof STATUS_VALUES)[number];
 
+type NotifyMethod = "terminal" | "command";
+
 type IdleNotifyConfig = {
 	enabled?: boolean;
 	title?: string;
 	appName?: string;
+	notifyMethod?: NotifyMethod;
 	notifyCommand?: string;
 	notifyArgs?: string[];
 	soundPath?: string;
@@ -22,10 +25,18 @@ type IdleNotifyConfig = {
 	minIntervalMs?: number;
 };
 
-type ResolvedNotifier = {
+type TerminalNotifier = {
+	type: "terminal";
+	send: (title: string, body: string) => void;
+};
+
+type CommandNotifier = {
+	type: "command";
 	command: string;
 	buildArgs: (title: string, body: string, status: NotifyStatus) => string[];
 };
+
+type ResolvedNotifier = TerminalNotifier | CommandNotifier;
 
 type ResolvedPlayer = {
 	command: string;
@@ -55,7 +66,7 @@ const DEFAULT_SOUND_PLAYERS = ["mpv", "ffplay", "paplay", "aplay", "mpg123", "pl
 export default function idleNotifyExtension(pi: ExtensionAPI) {
 	let state: ExtensionState | null = null;
 
-	const refreshState = (cwd: string, hasUI: boolean) => {
+	const refreshState = (cwd: string) => {
 		const config = normalizeConfig(loadConfig(cwd));
 		const notifier = resolveNotifier(config);
 		const player = resolvePlayer(config);
@@ -67,24 +78,23 @@ export default function idleNotifyExtension(pi: ExtensionAPI) {
 		};
 	};
 
-	pi.on("session_start", async (_event, ctx) => {
-		refreshState(ctx.cwd, ctx.hasUI);
+	const onSessionEvent = async (_event: any, ctx: any) => {
+		refreshState(ctx.cwd);
 		if (!state) return;
 		maybeWarnUser(state, ctx.hasUI, ctx);
-	});
+	};
 
-	pi.on("session_switch", async (_event, ctx) => {
-		refreshState(ctx.cwd, ctx.hasUI);
-		if (!state) return;
-		maybeWarnUser(state, ctx.hasUI, ctx);
-	});
+	pi.on("session_start", onSessionEvent);
+	pi.on("session_switch", onSessionEvent);
+	pi.on("session_fork", onSessionEvent);
+	pi.on("session_tree", onSessionEvent);
 
 	pi.on("agent_end", async (event, ctx) => {
-		if (!state) refreshState(ctx.cwd, ctx.hasUI);
+		if (!state) refreshState(ctx.cwd);
 		if (!state) return;
 		const config = state.config;
 		if (!config.enabled) return;
-		if (ctx.hasPendingMessages?.() || (ctx.isIdle && !ctx.isIdle())) return;
+		if (ctx.hasPendingMessages?.()) return;
 
 		const now = Date.now();
 		if (config.minIntervalMs && now - state.lastNotifyAt < config.minIntervalMs) return;
@@ -95,18 +105,19 @@ export default function idleNotifyExtension(pi: ExtensionAPI) {
 		const preview = config.includePreview ? buildPreview(event.messages ?? [], config.previewMaxLength) : "";
 		const { title, body } = buildNotification(config, status, preview);
 
-		await sendNotification(pi, state.notifier, title, body, status);
-		await playSound(pi, state.player, config, status, ctx.cwd);
+		await Promise.all([
+			sendNotification(pi, state.notifier, title, body, status),
+			playSound(pi, state.player, config, status, ctx.cwd),
+		]);
 
 		state.lastNotifyAt = now;
 	});
-
 }
 
 function maybeWarnUser(state: ExtensionState, hasUI: boolean, ctx: { ui?: any }) {
 	if (!hasUI || !ctx.ui) return;
 	if (state.config.enabled && !state.notifier) {
-		ctx.ui.notify("idle-notify: No desktop notifier found (install notify-send or set idleNotify.notifyCommand).", "warning");
+		ctx.ui.notify("idle-notify: No notifier available (terminal escape sequences failed and no desktop notifier found).", "warning");
 	}
 	if (hasSoundConfigured(state.config) && !state.player) {
 		ctx.ui.notify("idle-notify: Sound configured but no player found (install mpv/ffplay or set idleNotify.soundPlayer).", "warning");
@@ -178,16 +189,50 @@ function readJson(filePath: string): any | null {
 		if (!fs.existsSync(filePath)) return null;
 		const raw = fs.readFileSync(filePath, "utf8");
 		return JSON.parse(raw);
-	} catch {
+	} catch (err) {
+		// File exists but failed to parse — worth knowing about
+		if (fs.existsSync(filePath)) {
+			const msg = err instanceof Error ? err.message : String(err);
+			console.error(`idle-notify: Failed to parse ${filePath}: ${msg}`);
+		}
 		return null;
 	}
 }
 
-function resolveNotifier(config: IdleNotifyConfig): ResolvedNotifier | null {
+// --- Terminal escape sequence notifications (zero-dependency) ---
+
+function resolveTerminalNotifier(): TerminalNotifier | null {
+	// Windows Terminal under WSL — no terminal escape support, skip
+	if (process.env.WT_SESSION) return null;
+
+	// Kitty uses OSC 99
+	if (process.env.KITTY_WINDOW_ID) {
+		return {
+			type: "terminal",
+			send: (title, body) => {
+				process.stdout.write(`\x1b]99;i=1:d=0;${title}\x1b\\`);
+				process.stdout.write(`\x1b]99;i=1:p=body;${body}\x1b\\`);
+			},
+		};
+	}
+
+	// OSC 777 — Ghostty, iTerm2, WezTerm, rxvt-unicode
+	return {
+		type: "terminal",
+		send: (title, body) => {
+			process.stdout.write(`\x1b]777;notify;${title};${body}\x07`);
+		},
+	};
+}
+
+// --- External command notifications (fallback) ---
+
+function resolveCommandNotifier(config: IdleNotifyConfig): CommandNotifier | null {
 	if (config.notifyCommand) {
 		const command = resolveCommand(config.notifyCommand);
 		if (!command) return null;
 		return {
+			type: "command",
 			command,
 			buildArgs: (title, body, status) =>
 				applyTemplate(config.notifyArgs ?? ["{title}", "{body}"], { title, body, status }),
@@ -198,6 +243,7 @@ function resolveNotifier(config: IdleNotifyConfig): ResolvedNotifier | null {
 		const command = findExecutable("notify-send");
 		if (!command) return null;
 		return {
+			type: "command",
 			command,
 			buildArgs: (title, body, status) => {
 				const urgency = status === "error" ? "critical" : status === "question" || status === "permission" ? "normal" : "low";
@@ -210,6 +256,7 @@ function resolveNotifier(config: IdleNotifyConfig): ResolvedNotifier | null {
 		const command = findExecutable("osascript");
 		if (!command) return null;
 		return {
+			type: "command",
 			command,
 			buildArgs: (title, body) => {
 				const safeTitle = escapeAppleScript(title);
@@ -223,12 +270,26 @@ function resolveNotifier(config: IdleNotifyConfig): ResolvedNotifier | null {
 		const command = findExecutable("powershell.exe") ?? findExecutable("powershell");
 		if (!command) return null;
 		return {
+			type: "command",
 			command,
 			buildArgs: (title, body) => ["-NoProfile", "-Command", windowsToastScript(title, body)],
 		};
 	}
 
 	return null;
+}
+
+function resolveNotifier(config: IdleNotifyConfig): ResolvedNotifier | null {
+	// Explicit user preference
+	if (config.notifyMethod === "command" || config.notifyCommand) {
+		return resolveCommandNotifier(config);
+	}
+	if (config.notifyMethod === "terminal") {
+		return resolveTerminalNotifier();
+	}
+
+	// Default: terminal escape sequences first, external command as fallback
+	return resolveTerminalNotifier() ?? resolveCommandNotifier(config);
 }
 
 function resolvePlayer(config: IdleNotifyConfig): ResolvedPlayer | null {
@@ -330,17 +391,32 @@ function applyTemplate(args: string[], variables: Record<string, string | undefi
 	);
 }
 
+// --- Status classification ---
+// Uses structural signals (stopReason, tool errors, trailing punctuation) rather than
+// fragile substring matching against the assistant's natural language text.
+
 function classifyStatus(messages: any[]): NotifyStatus {
 	const assistant = [...messages].reverse().find((message) => message?.role === "assistant");
-	const assistantText = extractText(assistant);
-	const toolError = messages.some((message) => message?.role === "toolResult" && message?.isError);
 	const stopReason = assistant?.stopReason ?? "";
+	const toolError = messages.some((message) => message?.role === "toolResult" && message?.isError);
 
 	if (stopReason === "error" || toolError) return "error";
-	if (matchesPermission(assistantText)) return "permission";
-	if (matchesFinished(assistantText)) return "finished";
-	if (matchesQuestion(assistantText)) return "question";
-	return "misc";
+
+	// Check if the agent stopped because it wanted to call tools but couldn't (permission-like)
+	if (stopReason === "tool_use" || stopReason === "end_turn") {
+		const hasPendingToolCalls = assistant?.content?.some?.((block: any) => block?.type === "tool_use");
+		if (hasPendingToolCalls && stopReason === "tool_use") return "permission";
+	}
+
+	// Use trailing sentence structure for question detection — more reliable than
+	// scanning the full text for common English phrases that appear in normal prose.
+	const assistantText = extractText(assistant);
+	if (assistantText) {
+		const trimmed = assistantText.trimEnd();
+		if (trimmed.endsWith("?")) return "question";
+	}
+
+	return "finished";
 }
 
 function extractText(message: any): string {
@@ -352,45 +428,6 @@ function extractText(message: any): string {
 		.map((block: any) => block.text)
 		.join("\n")
 		.trim();
-}
-
-function matchesPermission(text: string): boolean {
-	const normalized = text.toLowerCase();
-	return [
-		"permission",
-		"needs your approval",
-		"need your approval",
-		"need your permission",
-		"allow me",
-		"approve",
-		"confirm",
-		"proceed",
-		"can i proceed",
-		"should i proceed",
-		"do you want me",
-	].some((phrase) => normalized.includes(phrase));
-}
-
-function matchesFinished(text: string): boolean {
-	const normalized = text.toLowerCase();
-	return [
-		"ready for review",
-		"task complete",
-		"task completed",
-		"all set",
-		"finished",
-		"done",
-		"ready to go",
-	].some((phrase) => normalized.includes(phrase));
-}
-
-function matchesQuestion(text: string): boolean {
-	if (!text) return false;
-	if (text.includes("?")) return true;
-	const normalized = text.toLowerCase();
-	return ["can you", "could you", "would you", "do you", "please confirm", "let me know"].some((phrase) =>
-		normalized.includes(phrase)
-	);
 }
 
 function buildPreview(messages: any[], maxLength: number): string {
@@ -412,7 +449,11 @@ function buildNotification(config: IdleNotifyConfig, status: NotifyStatus, previ
 async function sendNotification(pi: ExtensionAPI, notifier: ResolvedNotifier | null, title: string, body: string, status: NotifyStatus) {
 	if (!notifier) return;
 	try {
-		await pi.exec(notifier.command, notifier.buildArgs(title, body, status));
+		if (notifier.type === "terminal") {
+			notifier.send(title, body);
+		} else {
+			await pi.exec(notifier.command, notifier.buildArgs(title, body, status));
+		}
 	} catch {
 		return;
 	}
