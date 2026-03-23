@@ -3,27 +3,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const STATUS_VALUES = ["finished", "question", "error", "permission", "misc"] as const;
-type NotifyStatus = (typeof STATUS_VALUES)[number];
+import {
+	STATUS_VALUES,
+	DEFAULT_CONFIG,
+	normalizeConfig,
+	mergeConfig,
+	applyTemplate,
+	classifyStatus,
+	buildPreview,
+	buildNotification,
+	hasSoundConfigured,
+	resolveSoundPath,
+	defaultArgsForPlayer,
+	escapeAppleScript,
+	escapePowerShell,
+} from "./helpers.js";
 
-type NotifyMethod = "terminal" | "command";
-
-type IdleNotifyConfig = {
-	enabled?: boolean;
-	title?: string;
-	appName?: string;
-	notifyMethod?: NotifyMethod;
-	notifyCommand?: string;
-	notifyArgs?: string[];
-	soundPath?: string;
-	soundByStatus?: Partial<Record<NotifyStatus, string>>;
-	soundPlayer?: string;
-	soundPlayerArgs?: string[];
-	notifyOn?: NotifyStatus[];
-	includePreview?: boolean;
-	previewMaxLength?: number;
-	minIntervalMs?: number;
-};
+import type { NotifyStatus, IdleNotifyConfig } from "./helpers.js";
 
 type TerminalNotifier = {
 	type: "terminal";
@@ -48,17 +44,6 @@ type ExtensionState = {
 	notifier: ResolvedNotifier | null;
 	player: ResolvedPlayer | null;
 	lastNotifyAt: number;
-};
-
-const DEFAULT_CONFIG: Required<
-	Pick<IdleNotifyConfig, "enabled" | "title" | "notifyOn" | "includePreview" | "previewMaxLength" | "minIntervalMs">
-> = {
-	enabled: true,
-	title: "Pi",
-	notifyOn: [...STATUS_VALUES],
-	includePreview: false,
-	previewMaxLength: 160,
-	minIntervalMs: 0,
 };
 
 const DEFAULT_SOUND_PLAYERS = ["mpv", "ffplay", "paplay", "aplay", "mpg123", "play", "cvlc", "afplay"];
@@ -124,38 +109,6 @@ function maybeWarnUser(state: ExtensionState, hasUI: boolean, ctx: { ui?: any })
 	}
 }
 
-function hasSoundConfigured(config: IdleNotifyConfig): boolean {
-	return Boolean(config.soundPath || (config.soundByStatus && Object.keys(config.soundByStatus).length > 0));
-}
-
-function normalizeConfig(config: IdleNotifyConfig): IdleNotifyConfig {
-	const normalized: IdleNotifyConfig = {
-		...DEFAULT_CONFIG,
-		...config,
-		soundByStatus: {
-			...(config.soundByStatus ?? {}),
-		},
-	};
-
-	if (config.notifyOn && Array.isArray(config.notifyOn)) {
-		normalized.notifyOn = config.notifyOn.filter((status) => STATUS_VALUES.includes(status));
-	}
-
-	if (!normalized.notifyOn || normalized.notifyOn.length === 0) {
-		normalized.notifyOn = [...STATUS_VALUES];
-	}
-
-	if (typeof normalized.previewMaxLength !== "number" || normalized.previewMaxLength <= 0) {
-		normalized.previewMaxLength = DEFAULT_CONFIG.previewMaxLength;
-	}
-
-	if (typeof normalized.minIntervalMs !== "number" || normalized.minIntervalMs < 0) {
-		normalized.minIntervalMs = DEFAULT_CONFIG.minIntervalMs;
-	}
-
-	return normalized;
-}
-
 function loadConfig(cwd: string): IdleNotifyConfig {
 	const configDir = resolveConfigDir();
 	const globalSettings = readJson(path.join(configDir, "settings.json"));
@@ -168,18 +121,6 @@ function loadConfig(cwd: string): IdleNotifyConfig {
 	return merged;
 }
 
-function mergeConfig(base: IdleNotifyConfig, override?: IdleNotifyConfig | null): IdleNotifyConfig {
-	if (!override) return { ...base };
-	return {
-		...base,
-		...override,
-		notifyOn: override.notifyOn ?? base.notifyOn,
-		notifyArgs: override.notifyArgs ?? base.notifyArgs,
-		soundByStatus: { ...(base.soundByStatus ?? {}), ...(override.soundByStatus ?? {}) },
-		soundPlayerArgs: override.soundPlayerArgs ?? base.soundPlayerArgs,
-	};
-}
-
 function resolveConfigDir(): string {
 	return process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
 }
@@ -190,7 +131,6 @@ function readJson(filePath: string): any | null {
 		const raw = fs.readFileSync(filePath, "utf8");
 		return JSON.parse(raw);
 	} catch (err) {
-		// File exists but failed to parse — worth knowing about
 		if (fs.existsSync(filePath)) {
 			const msg = err instanceof Error ? err.message : String(err);
 			console.error(`idle-notify: Failed to parse ${filePath}: ${msg}`);
@@ -202,10 +142,8 @@ function readJson(filePath: string): any | null {
 // --- Terminal escape sequence notifications (zero-dependency) ---
 
 function resolveTerminalNotifier(): TerminalNotifier | null {
-	// Windows Terminal under WSL — no terminal escape support, skip
 	if (process.env.WT_SESSION) return null;
 
-	// Kitty uses OSC 99
 	if (process.env.KITTY_WINDOW_ID) {
 		return {
 			type: "terminal",
@@ -216,7 +154,6 @@ function resolveTerminalNotifier(): TerminalNotifier | null {
 		};
 	}
 
-	// OSC 777 — Ghostty, iTerm2, WezTerm, rxvt-unicode
 	return {
 		type: "terminal",
 		send: (title, body) => {
@@ -280,7 +217,6 @@ function resolveCommandNotifier(config: IdleNotifyConfig): CommandNotifier | nul
 }
 
 function resolveNotifier(config: IdleNotifyConfig): ResolvedNotifier | null {
-	// Explicit user preference
 	if (config.notifyMethod === "command" || config.notifyCommand) {
 		return resolveCommandNotifier(config);
 	}
@@ -288,7 +224,6 @@ function resolveNotifier(config: IdleNotifyConfig): ResolvedNotifier | null {
 		return resolveTerminalNotifier();
 	}
 
-	// Default: terminal escape sequences first, external command as fallback
 	return resolveTerminalNotifier() ?? resolveCommandNotifier(config);
 }
 
@@ -327,17 +262,6 @@ function buildSoundArgs(args: string[] | undefined, soundPath: string, player: s
 	return [...replaced, soundPath];
 }
 
-function defaultArgsForPlayer(player: string): string[] {
-	const base = path.basename(player).toLowerCase();
-	if (base.includes("mpv")) return ["--no-video", "--quiet", "{soundPath}"];
-	if (base.includes("ffplay")) return ["-nodisp", "-autoexit", "-hide_banner", "-loglevel", "error", "{soundPath}"];
-	if (base.includes("cvlc")) return ["--play-and-exit", "--quiet", "{soundPath}"];
-	if (base.includes("mpg123")) return ["-q", "{soundPath}"];
-	if (base.includes("afplay")) return ["{soundPath}"];
-	if (base === "play") return ["-q", "{soundPath}"];
-	return ["{soundPath}"];
-}
-
 function findExecutable(name: string): string | null {
 	if (!name) return null;
 	if (name.includes(path.sep) || name.includes("/")) {
@@ -359,10 +283,6 @@ function findExecutable(name: string): string | null {
 	return null;
 }
 
-function escapeAppleScript(input: string): string {
-	return input.replace(/\\/g, "\\\\").replace(/\"/g, "\\\"");
-}
-
 function windowsToastScript(title: string, body: string): string {
 	const type = "Windows.UI.Notifications";
 	const mgr = `[${type}.ToastNotificationManager, ${type}, ContentType = WindowsRuntime]`;
@@ -375,75 +295,6 @@ function windowsToastScript(title: string, body: string): string {
 		`$xml.GetElementsByTagName('text')[1].AppendChild($xml.CreateTextNode('${escapePowerShell(body)}')) > $null`,
 		`[${type}.ToastNotificationManager]::CreateToastNotifier('${escapePowerShell(title)}').Show(${toast})`,
 	].join("; ");
-}
-
-function escapePowerShell(input: string): string {
-	return input.replace(/'/g, "''");
-}
-
-function applyTemplate(args: string[], variables: Record<string, string | undefined>): string[] {
-	return args.map((arg) =>
-		arg
-			.replace(/\{title\}/g, variables.title ?? "")
-			.replace(/\{body\}/g, variables.body ?? "")
-			.replace(/\{status\}/g, variables.status ?? "")
-			.replace(/\{soundPath\}/g, variables.soundPath ?? "")
-	);
-}
-
-// --- Status classification ---
-// Uses structural signals (stopReason, tool errors, trailing punctuation) rather than
-// fragile substring matching against the assistant's natural language text.
-
-function classifyStatus(messages: any[]): NotifyStatus {
-	const assistant = [...messages].reverse().find((message) => message?.role === "assistant");
-	const stopReason = assistant?.stopReason ?? "";
-	const toolError = messages.some((message) => message?.role === "toolResult" && message?.isError);
-
-	if (stopReason === "error" || toolError) return "error";
-
-	// Check if the agent stopped because it wanted to call tools but couldn't (permission-like)
-	if (stopReason === "tool_use" || stopReason === "end_turn") {
-		const hasPendingToolCalls = assistant?.content?.some?.((block: any) => block?.type === "tool_use");
-		if (hasPendingToolCalls && stopReason === "tool_use") return "permission";
-	}
-
-	// Use trailing sentence structure for question detection — more reliable than
-	// scanning the full text for common English phrases that appear in normal prose.
-	const assistantText = extractText(assistant);
-	if (assistantText) {
-		const trimmed = assistantText.trimEnd();
-		if (trimmed.endsWith("?")) return "question";
-	}
-
-	return "finished";
-}
-
-function extractText(message: any): string {
-	if (!message?.content) return "";
-	if (typeof message.content === "string") return message.content;
-	if (!Array.isArray(message.content)) return "";
-	return message.content
-		.filter((block: any) => block?.type === "text" && typeof block.text === "string")
-		.map((block: any) => block.text)
-		.join("\n")
-		.trim();
-}
-
-function buildPreview(messages: any[], maxLength: number): string {
-	const assistant = [...messages].reverse().find((message) => message?.role === "assistant");
-	const text = extractText(assistant).replace(/\s+/g, " ").trim();
-	if (!text) return "";
-	if (text.length <= maxLength) return text;
-	return `${text.slice(0, Math.max(0, maxLength - 1))}…`;
-}
-
-function buildNotification(config: IdleNotifyConfig, status: NotifyStatus, preview: string) {
-	const title = config.title ?? DEFAULT_CONFIG.title;
-	const label = status === "misc" ? "ready" : status;
-	const bodyBase = `Ready for input (${label})`;
-	const body = config.includePreview && preview ? `${bodyBase}\n${preview}` : bodyBase;
-	return { title, body };
 }
 
 async function sendNotification(pi: ExtensionAPI, notifier: ResolvedNotifier | null, title: string, body: string, status: NotifyStatus) {
@@ -475,13 +326,4 @@ async function playSound(
 	} catch {
 		return;
 	}
-}
-
-function resolveSoundPath(config: IdleNotifyConfig, status: NotifyStatus, cwd: string): string | null {
-	const override = config.soundByStatus?.[status];
-	const soundPath = override ?? config.soundPath;
-	if (!soundPath) return null;
-	if (soundPath.startsWith("~")) return path.join(os.homedir(), soundPath.slice(1));
-	if (path.isAbsolute(soundPath)) return soundPath;
-	return path.resolve(cwd, soundPath);
 }
